@@ -7,7 +7,9 @@
 //! does not hold. The Rust node serves neither route: both come back 404 with
 //! an empty body, which says nothing about the box. Its own API answers the
 //! spend question at `/api/v1/mempool/by-box-id/{id}` (where a proxy lets it
-//! through) and has no lookup for outputs. Every node lists its whole mempool
+//! through) and has no lookup for outputs. From 0.19 on that address is gone
+//! (`GET /api/v1/mempool/transactions?box={id}` replaces it, and a node that
+//! does not know the `box` filter lists the whole pool instead). Every node lists its whole mempool
 //! at `/transactions/unconfirmed`.
 //!
 //! So each question goes to the routes in order, and only the node's own
@@ -24,8 +26,14 @@ use std::collections::HashMap;
 pub enum SpendRoute {
     /// `GET /transactions/unconfirmed/inputs/byBoxId/{id}` (Scala nodes).
     InputsByBoxId,
-    /// `GET /api/v1/mempool/by-box-id/{id}`: the Rust node's own API.
+    /// `GET /api/v1/mempool/by-box-id/{id}`: the Rust node's own API up to
+    /// 0.18. Answers `410 moved` or 404 from 0.19 on.
     Native,
+    /// `GET /api/v1/mempool/transactions?box={id}`: the Rust node's own API
+    /// from 0.19 on. A node that does not know the `box` filter (0.18) lists
+    /// its whole pool instead, so a listed transaction only counts once its
+    /// own detail shows it spends the box.
+    NativeTransactions,
     /// The whole of `GET /transactions/unconfirmed`, read until two passes
     /// agree.
     WholeMempool,
@@ -88,9 +96,13 @@ fn is_not_found(status: u16, body: &str) -> bool {
 /// that says nothing about the route, which fails the lookup.
 fn unserved_or_failed<T>(status: u16, body: &str, what: &str) -> Result<ById<T>, String> {
     match status {
-        403 | 404 | 405 | 501 => Ok(ById::Unserved(format!("{what}: {status}{}", excerpt(body)))),
+        403 | 404 | 405 | 410 | 501 => Ok(ById::Unserved(format!("{what}: {status}{}", excerpt(body)))),
         _ => Err(format!("{what} failed ({status}): {body}")),
     }
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn excerpt(body: &str) -> String {
@@ -234,7 +246,12 @@ impl ErgoNodeClient {
         // In order. A failure stops here: it says nothing about which route
         // the node serves, so nothing is learned from it.
         let mut passed = Vec::new();
-        for route in [SpendRoute::InputsByBoxId, SpendRoute::Native, SpendRoute::WholeMempool] {
+        for route in [
+            SpendRoute::InputsByBoxId,
+            SpendRoute::NativeTransactions,
+            SpendRoute::Native,
+            SpendRoute::WholeMempool,
+        ] {
             match self.spends_on(route, box_id, whole).await? {
                 ById::Answer(spent) => {
                     self.learn(|r| r.spends = Some(route));
@@ -303,10 +320,70 @@ impl ErgoNodeClient {
                     _ => unserved_or_failed(status, &body, what),
                 }
             }
+            SpendRoute::NativeTransactions => self.native_transactions_spends(box_id).await,
             SpendRoute::WholeMempool => {
                 let txs = self.whole_mempool(whole).await?;
                 Ok(ById::Answer(spends_in(txs, box_id)))
             }
+        }
+    }
+
+    /// `GET /api/v1/mempool/transactions?box={id}` (0.19 and later).
+    ///
+    /// A node that does not know `box` (0.18) ignores it and lists the whole
+    /// pool, so a listed transaction counts only when its own detail names
+    /// the box among its inputs. One that does not means the node does not
+    /// filter: the route is passed over, never read as a spend or as none.
+    async fn native_transactions_spends(&self, box_id: &str) -> Result<ById<bool>, String> {
+        let what = "Native mempool transactions lookup";
+        let id = box_id.to_ascii_lowercase();
+        let (status, body) = self
+            .get_text(&format!("/api/v1/mempool/transactions?box={id}&limit=1"))
+            .await?;
+        match status {
+            200 => {}
+            // Mempool filtering not wired on this node.
+            409 => {
+                return Ok(ById::Unserved(format!("{what}: 409, filtering is not wired")))
+            }
+            // A bad box id or filter, an exceeded budget: no answer about the box.
+            400 | 413 => return Err(format!("{what} for {box_id} refused ({status}): {body}")),
+            _ => return unserved_or_failed(status, &body, what),
+        }
+        let page = serde_json::from_str::<serde_json::Value>(&body).ok();
+        let Some(items) = page.as_ref().and_then(|p| p["items"].as_array()) else {
+            return Ok(ById::Unserved(format!("{what}: 200{}", excerpt(&body))));
+        };
+        let Some(first) = items.first() else {
+            return Ok(ById::Answer(false));
+        };
+        let Some(tx_id) = first["tx_id"].as_str().filter(|t| is_hex64(t)) else {
+            return Ok(ById::Unserved(format!("{what}: a listed transaction has no id")));
+        };
+        let (status, detail) = self
+            .get_text(&format!("/api/v1/mempool/transactions/{tx_id}"))
+            .await?;
+        if status == 404 {
+            // Gone from the pool between the two reads; not an answer.
+            return Err(format!("{what} for {box_id}: {tx_id} left the pool, ask again"));
+        }
+        if status != 200 {
+            return Err(format!("{what} for {box_id}: detail of {tx_id} failed ({status})"));
+        }
+        let spends = serde_json::from_str::<serde_json::Value>(&detail)
+            .ok()
+            .and_then(|d| {
+                d["inputs"].as_array().map(|inputs| {
+                    inputs
+                        .iter()
+                        .any(|i| i["box_id"].as_str().is_some_and(|b| b.eq_ignore_ascii_case(&id)))
+                })
+            });
+        match spends {
+            Some(true) => Ok(ById::Answer(true)),
+            _ => Ok(ById::Unserved(format!(
+                "{what}: the node lists {tx_id} for a box it does not spend, so it does not filter"
+            ))),
         }
     }
 
