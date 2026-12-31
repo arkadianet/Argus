@@ -173,7 +173,9 @@ async fn a_list_past_the_cap_shows_but_cannot_be_spent_from() {
 #[tokio::test]
 async fn a_pending_spend_is_read_by_box_id() {
     let node = Node::start(scala_only(|target| {
-        if target.ends_with("/spent") {
+        if target.contains("/outputs/byBoxId/") {
+            (404, NOT_FOUND.into())
+        } else if target.ends_with("/spent") {
             (200, r#"{"boxId":"spent","spendingProof":{}}"#.into())
         } else if target.ends_with("/free") {
             (404, NOT_FOUND.into())
@@ -197,7 +199,7 @@ async fn a_pending_spend_is_read_by_box_id() {
         .requests()
         .iter()
         .filter(|r| !is_native(r) && !is_native_tx(r))
-        .all(|r| r.starts_with("GET /transactions/unconfirmed/inputs/byBoxId/")));
+        .all(|r| r.contains("/unconfirmed/inputs/byBoxId/") || r.contains("/unconfirmed/outputs/byBoxId/")));
 }
 
 #[tokio::test]
@@ -210,7 +212,9 @@ async fn box_status_tells_pending_confirmed_and_gone_apart() {
             (k, "fresh") if k.ends_with("outputs/byBoxId") => true,
             _ => false,
         };
-        if found {
+        if is_whole_mempool(target) {
+            (200, "[]".into())
+        } else if found {
             (200, format!(r#"{{"boxId":"{id}","ergoTree":"{TREE}"}}"#))
         } else {
             (404, NOT_FOUND.into())
@@ -244,6 +248,9 @@ async fn a_spending_read_fails_when_the_mempool_cannot_be_read() {
 async fn only_unconfirmed_boxes_nothing_pending_spends_stay_offered() {
     let node = Node::start(scala_only(|target| {
         let id = target.rsplit('/').next().unwrap_or_default();
+        if target.contains("/outputs/byBoxId/") {
+            return (404, NOT_FOUND.into());
+        }
         match id {
             "free" | "still-coming" => (404, NOT_FOUND.into()),
             "spent" | "forwarded" => (200, format!(r#"{{"boxId":"{id}"}}"#)),
@@ -431,7 +438,9 @@ async fn a_scala_not_found_is_not_spent_and_the_route_is_remembered() {
         [
             "GET /api/v1/mempool/transactions?box=free&limit=1",
             "GET /api/v1/mempool/by-box-id/free",
+            "GET /transactions/unconfirmed/outputs/byBoxId/free",
             "GET /transactions/unconfirmed/inputs/byBoxId/free",
+            "GET /transactions/unconfirmed/outputs/byBoxId/also-free",
             "GET /transactions/unconfirmed/inputs/byBoxId/also-free",
         ]
     );
@@ -449,7 +458,7 @@ async fn an_empty_404_is_not_read_as_not_spent() {
         [
             "GET /api/v1/mempool/transactions?box=forwarded&limit=1",
             "GET /api/v1/mempool/by-box-id/forwarded",
-            "GET /transactions/unconfirmed/inputs/byBoxId/forwarded",
+            "GET /transactions/unconfirmed/outputs/byBoxId/forwarded",
             "GET /transactions/unconfirmed?offset=0&limit=100",
         ]
     );
@@ -626,8 +635,8 @@ async fn box_status_fails_when_nothing_answers_about_pending_outputs() {
         true => (404, NOT_FOUND.into()),
         false => (404, String::new()),
     });
-    let error = node.client().box_status("fresh").await.unwrap_err();
-    assert!(error.contains("UTXO lookup"), "{error}");
+    // (outputs unclear, so the spend question goes to the pool, which fails)
+    assert!(node.client().box_status("fresh").await.is_err());
 }
 
 #[tokio::test]
@@ -824,4 +833,74 @@ async fn the_scala_route_of_a_rust_node_does_not_outvote_its_own_answer() {
     });
     assert!(node.client().mempool_spends(BOX).await.unwrap());
     assert!(node.requests().iter().all(|r| !is_scala_by_id(r)));
+}
+
+// ─── A 404 of inputs/byBoxId is "not spent" only for a box that is no pool output
+
+/// A Scala node in its own form: the by-id routes only. `pool_outputs` are
+/// boxes that a pool transaction creates (the inputs route does not see their
+/// spends), `spent` the confirmed boxes a pool transaction spends.
+fn scala_node(pool_outputs: &'static [&'static str], spent: &'static [&'static str], pool: Vec<serde_json::Value>) -> Node {
+    let list = serde_json::to_string(&pool).unwrap();
+    Node::start(scala_only(move |target| {
+        let id = id_of(target);
+        if target.contains("/outputs/byBoxId/") {
+            match pool_outputs.contains(&id) {
+                true => (200, format!(r#"{{"boxId":"{id}"}}"#)),
+                false => (404, NOT_FOUND.into()),
+            }
+        } else if target.contains("/inputs/byBoxId/") {
+            match spent.contains(&id) {
+                true => (200, format!(r#"{{"boxId":"{id}"}}"#)),
+                false => (404, NOT_FOUND.into()),
+            }
+        } else if is_whole_mempool(target) {
+            (200, list.clone())
+        } else {
+            (500, String::new())
+        }
+    }))
+}
+
+#[tokio::test]
+async fn a_pool_output_spent_in_the_pool_is_spent_though_the_inputs_route_says_not_found() {
+    let node = scala_node(
+        &["chained", "created-only"],
+        &["confirmed-spent"],
+        vec![pending_tx("t1", &["chained"], &["child"]), pending_tx("t0", &["x"], &["chained", "created-only"])],
+    );
+    let client = node.client();
+    assert!(client.mempool_spends("chained").await.unwrap());
+    assert!(!client.mempool_spends("created-only").await.unwrap());
+    assert!(client.mempool_spends("confirmed-spent").await.unwrap());
+    assert!(!client.mempool_spends("free").await.unwrap());
+    assert_eq!(client.spend_route(), Some(SpendRoute::InputsByBoxId));
+    // The usual box costs the two by-id requests and no read of the pool.
+    let usual: Vec<_> = node.requests().into_iter().filter(|r| r.ends_with("/free")).collect();
+    assert_eq!(usual.len(), 2, "{usual:?}");
+    assert!(node.requests().iter().filter(|r| is_whole_mempool(r)).count() <= 2);
+}
+
+#[tokio::test]
+async fn an_unclear_outputs_answer_is_never_not_spent() {
+    // The outputs route fails or the pool cannot be read: an error or the
+    // pool's own answer, never "not spent" by guess.
+    for (status, body) in [(500, ""), (200, "garbage"), (404, "")] {
+        let node = Node::start(scala_only(move |target| {
+            if target.contains("/outputs/byBoxId/") {
+                (status, body.into())
+            } else if target.contains("/inputs/byBoxId/") {
+                (404, NOT_FOUND.into())
+            } else {
+                (503, String::new())
+            }
+        }));
+        assert!(node.client().mempool_spends("chained").await.is_err(), "{status} {body:?}");
+    }
+    // Found as a pool output, but the pool cannot be read.
+    let node = Node::start(scala_only(|target| match target.contains("/outputs/byBoxId/") {
+        true => (200, r#"{"boxId":"chained"}"#.into()),
+        false => (503, String::new()),
+    }));
+    assert!(node.client().mempool_spends("chained").await.is_err());
 }

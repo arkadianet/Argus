@@ -278,6 +278,33 @@ impl ErgoNodeClient {
         match route {
             SpendRoute::InputsByBoxId => {
                 let what = "Mempool input lookup";
+                // Scala looks the box up in the confirmed state and drops it
+                // when it is not there, so a box that one pool transaction
+                // created and another spends is "not found" here. First ask
+                // whether the box is an unconfirmed output (the usual answer,
+                // a clear not-found, costs one request more); asking in this
+                // order leaves no moment in which the creator can be
+                // confirmed between the two questions.
+                let (status, body) = self
+                    .get_text(&format!("/transactions/unconfirmed/outputs/byBoxId/{box_id}"))
+                    .await?;
+                if (200..300).contains(&status) {
+                    if let Ok(answer) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+                        if !answer.is_null() {
+                            // The box is a pool output: only the pool can say.
+                            let txs = self.whole_mempool(whole).await?;
+                            return Ok(ById::Answer(spends_in(txs, box_id)));
+                        }
+                    }
+                    return Ok(ById::Unserved(format!("{what}: no clear answer on outputs{}", excerpt(&body))));
+                }
+                if !is_not_found(status, &body) {
+                    // No clear answer about the box: this route does not tell.
+                    return Ok(ById::Unserved(format!(
+                        "{what}: outputs lookup {status}{}",
+                        excerpt(&body)
+                    )));
+                }
                 let (status, body) = self
                     .get_text(&format!("/transactions/unconfirmed/inputs/byBoxId/{box_id}"))
                     .await?;
@@ -594,13 +621,30 @@ mod live_tests {
                 let input = d["inputs"][0]["box_id"].as_str().unwrap().to_string();
                 let output = d["outputs"][0]["box_id"].as_str().unwrap().to_string();
                 let unknown = "0f".repeat(32);
+                // A box that one pool transaction created and another spends.
+                let mut chained = unknown.clone();
+                let (_, all) = c.get_text("/api/v1/mempool/transactions?limit=200").await.unwrap();
+                let all: serde_json::Value = serde_json::from_str(&all).unwrap();
+                'find: for item in all["items"].as_array().unwrap() {
+                    if item["parents_in_pool"].as_u64().unwrap_or(0) == 0 { continue; }
+                    let (_, d) = c.get_text(&format!("/api/v1/mempool/transactions/{}", item["tx_id"].as_str().unwrap())).await.unwrap();
+                    let d: serde_json::Value = serde_json::from_str(&d).unwrap();
+                    for i in d["inputs"].as_array().unwrap() {
+                        let b = i["box_id"].as_str().unwrap();
+                        if c.get_text(&format!("/transactions/unconfirmed/outputs/byBoxId/{b}")).await.unwrap().0 == 200 {
+                            chained = b.to_string();
+                            break 'find;
+                        }
+                    }
+                }
+                println!("{addr} chained box found: {}", chained != unknown);
                 // Ground truth: the whole pool, read until two passes agree.
                 let truth = |b: &String| {
                     let b = b.clone();
                     async move { c.spends_on(SpendRoute::WholeMempool, &b, &mut None).await }
                 };
                 let mut wants = Vec::new();
-                for b in [&input, &output, &unknown] {
+                for b in [&input, &output, &unknown, &chained] {
                     match truth(b).await {
                         Ok(ById::Answer(t)) => wants.push(t),
                         _ => panic!("no ground truth from {addr}"),
@@ -614,11 +658,11 @@ mod live_tests {
                     SpendRoute::WholeMempool,
                 ] {
                     let mut got = Vec::new();
-                    for (what, b, want) in [("input", &input, wants[0]), ("output", &output, wants[1]), ("unknown", &unknown, wants[2])] {
+                    for (what, b, want) in [("input", &input, wants[0]), ("output", &output, wants[1]), ("unknown", &unknown, wants[2]), ("chained", &chained, wants[3])] {
                         let r = c.spends_on(route, b, &mut None).await;
                         let shown = match &r {
                             Ok(ById::Answer(s)) => {
-                                if *s != want && route != SpendRoute::InputsByBoxId {
+                                if *s != want {
                                     panic!("{addr} {route:?} {what}: {s}, truth {want}");
                                 }
                                 match *s == want {
@@ -634,7 +678,7 @@ mod live_tests {
                     println!("round {round} {addr} {route:?}: {}", got.join(" "));
                 }
                 // The full lookup, which learns a route per node.
-                for (b, want) in [(&input, wants[0]), (&output, wants[1]), (&unknown, wants[2])] {
+                for (b, want) in [(&input, wants[0]), (&output, wants[1]), (&unknown, wants[2]), (&chained, wants[3])] {
                     println!("  mempool_spends -> {:?} (truth {want})", c.mempool_spends(b).await);
                 }
                 println!("round {round} {addr} learned {:?}", c.spend_route());
