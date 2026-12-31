@@ -107,15 +107,19 @@ impl Drop for Node {
 
 const TREE: &str = "0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
-/// A Scala node's answer for a box its mempool (or UTXO set) does not hold.
 const T9: &str = "9999999999999999999999999999999999999999999999999999999999999999";
 const T1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+/// A missing box and a missing endpoint are different answers.
 const NOT_FOUND: &str = r#"{"error":404,"reason":"not-found","detail":null}"#;
+const NO_ENDPOINT: &str = r#"{
+    "error": 400, "reason": "bad.request",
+    "detail": "The requested resource/endpoint could not be found."
+}"#;
 
 fn page(from: usize, n: usize) -> String {
     serde_json::to_string(
         &(from..from + n)
-            .map(|i| serde_json::json!({"id": format!("{i:064x}"), "inputs": [], "outputs": []}))
+            .map(|i| pending_tx(&format!("{i:064x}"), &[&format!("{i:064x}")], &[]))
             .collect::<Vec<_>>(),
     )
     .unwrap()
@@ -179,8 +183,6 @@ async fn a_pending_spend_is_read_by_box_id() {
             (200, r#"{"boxId":"spent","spendingProof":{}}"#.into())
         } else if target.ends_with("/free") {
             (404, NOT_FOUND.into())
-        } else if target.ends_with("/nothing") {
-            (200, "null".into())
         } else if target.ends_with("/other") {
             (200, r#"{"boxId":"someone-else"}"#.into())
         } else {
@@ -190,8 +192,6 @@ async fn a_pending_spend_is_read_by_box_id() {
     let client = node.client();
     assert!(client.mempool_spends("spent").await.unwrap());
     assert!(!client.mempool_spends("free").await.unwrap());
-    // A success without the box is "not found", never "spent".
-    assert!(!client.mempool_spends("nothing").await.unwrap());
     // An answer about another box is an error, not a guess either way.
     assert!(client.mempool_spends("other").await.is_err());
     assert!(client.mempool_spends("broken").await.is_err());
@@ -200,6 +200,28 @@ async fn a_pending_spend_is_read_by_box_id() {
         .iter()
         .filter(|r| !is_native(r) && !is_native_tx(r))
         .all(|r| r.contains("/unconfirmed/inputs/byBoxId/") || r.contains("/unconfirmed/outputs/byBoxId/")));
+}
+
+#[tokio::test]
+async fn a_null_input_lookup_needs_a_pool_answer() {
+    let node = Node::start(scala_only(|target| {
+        if target.contains("/outputs/byBoxId/") {
+            (404, NOT_FOUND.into())
+        } else if target.contains("/inputs/byBoxId/") {
+            (200, "null".into())
+        } else if is_whole_mempool(target) {
+            (
+                200,
+                serde_json::to_string(&[pending_tx(T1, &[BOX], &[])]).unwrap(),
+            )
+        } else {
+            (500, String::new())
+        }
+    }));
+    let client = node.client();
+    assert!(client.mempool_spends(BOX).await.unwrap());
+    assert!(!client.mempool_spends("nothing").await.unwrap());
+    assert_eq!(client.spend_route(), Some(SpendRoute::WholeMempool));
 }
 
 #[tokio::test]
@@ -350,10 +372,8 @@ async fn a_list_that_never_holds_still_is_not_trusted() {
 
 // ─── Nodes that do not answer by id ──────────────────────────────────────
 //
-// The Rust node serves neither `/transactions/unconfirmed/{inputs,outputs}/
-// byBoxId`: both answer 404 with no body. Its own API answers spends at
-// `/api/v1/mempool/by-box-id`, unless a proxy shuts `/api/v1` with a
-// bodiless 403. None of those may read as "nothing pending".
+// A proxy may refuse the native API or leave a by-id route unserved.
+// Neither answer means "nothing pending".
 
 fn id_of(target: &str) -> &str {
     target.rsplit('/').next().unwrap_or_default()
@@ -399,7 +419,7 @@ fn pending_tx(id: &str, inputs: &[&str], outputs: &[&str]) -> serde_json::Value 
     })
 }
 
-/// The Rust node behind its proxy today: by-id routes 404 with no body,
+/// A node behind a proxy: by-id routes 404 with no body,
 /// `/api/v1` shut with a bodiless 403, and the whole mempool `txs`.
 fn rust_node(txs: Vec<serde_json::Value>) -> Node {
     let list = serde_json::to_string(&txs).unwrap();
@@ -413,12 +433,60 @@ fn rust_node(txs: Vec<serde_json::Value>) -> Node {
         } else if target.contains("/utxo/byId/") {
             match id_of(target) {
                 "settled" => (200, r#"{"boxId":"settled"}"#.into()),
-                _ => (404, NOT_FOUND.into()),
+                _ => (
+                    404,
+                    r#"{"error":404,"reason":"not-found","detail":"utxo box not found"}"#.into(),
+                ),
             }
         } else {
             (403, String::new())
         }
     })
+}
+
+#[tokio::test]
+async fn a_missing_native_endpoint_on_a_scala_node_falls_through_to_by_id() {
+    let node = Node::start(|target| {
+        if is_native_tx(target) || is_native(target) {
+            (400, NO_ENDPOINT.into())
+        } else if target.contains("/inputs/byBoxId/") && target.ends_with(BOX) {
+            (200, serde_json::json!({"boxId": BOX}).to_string())
+        } else if is_scala_by_id(target) {
+            (404, NOT_FOUND.into())
+        } else {
+            (500, String::new())
+        }
+    });
+    let client = node.client();
+    assert!(client.mempool_spends(BOX).await.unwrap());
+    assert_eq!(client.spend_route(), Some(SpendRoute::InputsByBoxId));
+    assert!(!client.mempool_spends(T9).await.unwrap());
+    assert_eq!(node.requests().len(), 6);
+}
+
+#[tokio::test]
+async fn a_bad_request_is_not_an_unknown_endpoint() {
+    for legacy in [false, true] {
+        let node = Node::start(move |target| {
+            if legacy && is_native_tx(target) {
+                (400, NO_ENDPOINT.into())
+            } else if is_native_tx(target) || is_native(target) {
+                (
+                    400,
+                    r#"{"error":400,"reason":"bad.request","detail":"invalid box id"}"#.into(),
+                )
+            } else {
+                (404, NOT_FOUND.into())
+            }
+        });
+        assert!(node
+            .client()
+            .mempool_spends(BOX)
+            .await
+            .unwrap_err()
+            .contains("400"));
+        assert!(node.requests().iter().all(|r| !is_scala_by_id(r)));
+    }
 }
 
 #[tokio::test]
@@ -471,7 +539,13 @@ async fn an_empty_404_is_not_read_as_not_spent() {
 
 #[tokio::test]
 async fn when_the_whole_mempool_cannot_be_read_the_lookup_fails() {
-    for (status, body) in [(500, r#"{"error":500}"#), (200, ""), (200, r#"{"error":1}"#)] {
+    for (status, body) in [
+        (500, r#"{"error":500}"#),
+        (200, ""),
+        (200, r#"{"error":1}"#),
+        (200, r#"{"items":[],"page":{"next_cursor":"more"}}"#),
+        (200, r#"{"items":[],"page":{"has_more":true}}"#),
+    ] {
         let node = Node::start(move |target| {
             if is_scala_by_id(target) {
                 (404, String::new())
@@ -488,18 +562,29 @@ async fn when_the_whole_mempool_cannot_be_read_the_lookup_fails() {
         assert_eq!(client.spend_route(), None);
     }
     // A transaction listed without its inputs' ids could hide the spend.
-    let node = Node::start(|target| match is_whole_mempool(target) {
-        true => (200, r#"[{"id":"t1","inputs":[{}],"outputs":[]}]"#.into()),
-        false => (404, String::new()),
-    });
-    let error = node.client().mempool_spends("free").await.unwrap_err();
-    assert!(error.contains("without its box ids"), "{error}");
+    for body in [
+        r#"[{"id":"t1","inputs":[{}],"outputs":[]}]"#,
+        r#"[{"id":"t1","inputs":[],"outputs":[]}]"#,
+        r#"[{"id":"t1","inputs":[{"boxId":""}],"outputs":[]}]"#,
+    ] {
+        let node = Node::start(move |target| match is_whole_mempool(target) {
+            true => (200, body.into()),
+            false => (404, String::new()),
+        });
+        let error = node.client().mempool_spends("free").await.unwrap_err();
+        assert!(error.contains("without its box ids"), "{error}");
+    }
 }
 
 #[tokio::test]
 async fn a_404_needs_the_nodes_not_found_to_mean_not_found() {
     // JSON, but not the node's not-found: a proxy's or a stand-in's page.
-    for body in [r#"{"error":404}"#, r#"{"reason":"not-found"}"#, "<html>404</html>"] {
+    for body in [
+        r#"{"error":404}"#,
+        r#"{"reason":"not-found"}"#,
+        r#"{"error":404,"reason":"not-found","detail":"The requested resource/endpoint could not be found."}"#,
+        "<html>404</html>",
+    ] {
         let node = Node::start(move |target| {
             if is_scala_by_id(target) {
                 (404, body.into())
@@ -522,15 +607,21 @@ async fn the_rust_nodes_own_lookup_answers_when_it_is_reachable() {
         } else if is_native_tx(target) {
             // 0.18 ignores `box` and lists its whole pool.
             if target.ends_with(T1) {
-                (200, serde_json::json!({"tx_id": T1, "inputs": [{"box_id": "forwarded"}]}).to_string())
+                (
+                    200,
+                    serde_json::json!({"tx_id": T1, "inputs": [{"box_id": BOX}]}).to_string(),
+                )
             } else if target.contains("/transactions/9999") {
-                (200, serde_json::json!({"tx_id": T9, "inputs": [{"box_id": "other"}]}).to_string())
+                (
+                    200,
+                    serde_json::json!({"tx_id": T9, "inputs": [{"box_id": T9}]}).to_string(),
+                )
             } else {
                 (200, serde_json::json!({"items": [{"tx_id": T9}], "page": {"limit": 1, "next_cursor": "x"}}).to_string())
             }
         } else if is_native(target) {
             match id_of(target) {
-                "forwarded" => (
+                BOX => (
                     200,
                     serde_json::json!({"items":[{"tx_id":T1,"fee":"1000000"}],"page":{"limit":50,"next_cursor":null}}).to_string(),
                 ),
@@ -541,17 +632,17 @@ async fn the_rust_nodes_own_lookup_answers_when_it_is_reachable() {
         }
     });
     let client = node.client();
-    assert!(client.mempool_spends("forwarded").await.unwrap());
+    assert!(client.mempool_spends(BOX).await.unwrap());
     assert_eq!(client.spend_route(), Some(SpendRoute::Native));
     assert!(!client.mempool_spends("free").await.unwrap());
     assert_eq!(
         node.requests(),
         [
-            "GET /api/v1/mempool/transactions?box=forwarded&limit=1",
-            "GET /api/v1/mempool/transactions/9999999999999999999999999999999999999999999999999999999999999999",
-            "GET /api/v1/mempool/by-box-id/forwarded",
-            "GET /api/v1/mempool/transactions/1111111111111111111111111111111111111111111111111111111111111111",
-            "GET /api/v1/mempool/by-box-id/free",
+            format!("GET /api/v1/mempool/transactions?box={BOX}&limit=1"),
+            format!("GET /api/v1/mempool/transactions/{T9}"),
+            format!("GET /api/v1/mempool/by-box-id/{BOX}"),
+            format!("GET /api/v1/mempool/transactions/{T1}"),
+            "GET /api/v1/mempool/by-box-id/free".to_string(),
         ]
     );
 }
@@ -578,9 +669,7 @@ async fn a_rust_node_that_cannot_filter_its_mempool_is_read_whole() {
 #[tokio::test]
 async fn the_rust_nodes_odd_answers_are_errors_not_guesses() {
     let node = Node::start(|target| {
-        if is_scala_by_id(target) {
-            (404, String::new())
-        } else if is_native_tx(target) {
+        if is_scala_by_id(target) || is_native_tx(target) {
             (404, String::new())
         } else if target.ends_with("/refused") {
             (400, r#"{"error":"invalid box id"}"#.into())
@@ -711,8 +800,7 @@ async fn the_whole_mempool_is_read_until_two_passes_agree() {
 
 const BOX: &str = "abababababababababababababababababababababababababababababababab";
 
-/// A 0.19 node: by-id routes and the old native address are gone (404 with no
-/// body, as the node answers an unknown address), the filter works.
+/// A 0.19 node with only the filtered listing and its detail available.
 fn node_019(spending: Vec<&'static str>) -> Node {
     Node::start(move |target| {
         if is_scala_by_id(target) || is_native(target) {
@@ -776,6 +864,108 @@ async fn a_019_node_that_changes_back_or_stops_is_worked_out_again() {
 }
 
 #[tokio::test]
+async fn a_missing_or_refused_detail_leaves_the_old_native_route_a_chance() {
+    for status in [403, 404, 405] {
+        let node = Node::start(move |target| {
+            if target.contains("transactions?box=") {
+                (
+                    200,
+                    serde_json::json!({"items": [{"tx_id": T9}], "page": {"next_cursor": "more"}})
+                        .to_string(),
+                )
+            } else if is_native_tx(target) && target.ends_with(T9) {
+                (status, String::new())
+            } else if is_native(target) {
+                (
+                    200,
+                    serde_json::json!({"items": [{"tx_id": T1}], "page": {"next_cursor": null}}).to_string(),
+                )
+            } else if is_native_tx(target) && target.ends_with(T1) {
+                (
+                    200,
+                    serde_json::json!({"tx_id": T1, "inputs": [{"box_id": BOX}]}).to_string(),
+                )
+            } else {
+                (500, String::new())
+            }
+        });
+        let client = node.client();
+        assert!(client.mempool_spends(BOX).await.unwrap(), "{status}");
+        assert_eq!(client.spend_route(), Some(SpendRoute::Native));
+        assert_eq!(node.requests().len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_legacy_detail_needs_an_independent_answer() {
+    for readable in [false, true] {
+        let node = Node::start(move |target| {
+            if is_native(target) {
+                (
+                    200,
+                    serde_json::json!({"items": [{"tx_id": T1}], "page": {"next_cursor": null}}).to_string(),
+                )
+            } else if is_native_tx(target) && target.ends_with(T1) {
+                (403, String::new())
+            } else if is_whole_mempool(target) && readable {
+                (
+                    200,
+                    serde_json::to_string(&[pending_tx(T1, &[BOX], &[])]).unwrap(),
+                )
+            } else {
+                (404, String::new())
+            }
+        });
+        let result = node.client().mempool_spends(BOX).await;
+        if readable {
+            assert_eq!(result, Ok(true));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_incomplete_native_page_cannot_rule_out_a_spend() {
+    for body in [
+        r#"{"items":[],"page":{"next_cursor":"more"}}"#,
+        r#"{"items":[],"page":{"has_more":true,"next_cursor":null}}"#,
+        r#"{"items":[]}"#,
+    ] {
+        let node = Node::start(move |target| match is_native_tx(target) {
+            true => (200, body.into()),
+            false => (503, String::new()),
+        });
+        assert!(node.client().mempool_spends(BOX).await.is_err(), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_listing_needs_readable_inputs_for_the_right_transaction() {
+    for detail in [
+        serde_json::json!({"tx_id": T1, "inputs": [{}]}),
+        serde_json::json!({"tx_id": T1, "inputs": []}),
+        serde_json::json!({"tx_id": T1, "inputs": [{"box_id": "short"}]}),
+        serde_json::json!({"tx_id": T9, "inputs": [{"box_id": T9}]}),
+        serde_json::json!({"tx_id": T1, "input_count": 2, "inputs": [{"box_id": T9}]}),
+    ] {
+        let node = Node::start(move |target| {
+            if is_native(target) {
+                (
+                    200,
+                    serde_json::json!({"items": [{"tx_id": T1}], "page": {"next_cursor": null}}).to_string(),
+                )
+            } else if is_native_tx(target) && target.ends_with(T1) {
+                (200, detail.to_string())
+            } else {
+                (404, String::new())
+            }
+        });
+        assert!(node.client().mempool_spends(BOX).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn a_019_error_is_never_not_spent() {
     for (status, body) in [(400, r#"{"error":{"reason":"invalid_params"}}"#), (413, "{}"), (500, "")] {
         let node = Node::start(move |target| {
@@ -795,11 +985,19 @@ async fn a_019_error_is_never_not_spent() {
             (200, serde_json::json!({"items": [{"tx_id": T1}], "page": {"next_cursor": null}}).to_string())
         } else if is_native_tx(target) {
             (503, String::new())
+        } else if is_native(target) {
+            (200, r#"{"items":[],"page":{"next_cursor":null}}"#.into())
         } else {
             (404, String::new())
         }
     });
-    assert!(node.client().mempool_spends(BOX).await.is_err());
+    assert!(node
+        .client()
+        .mempool_spends(BOX)
+        .await
+        .unwrap_err()
+        .contains("503"));
+    assert_eq!(node.requests().len(), 2);
 }
 
 #[tokio::test]
@@ -879,6 +1077,31 @@ async fn a_pool_output_spent_in_the_pool_is_spent_though_the_inputs_route_says_n
     let usual: Vec<_> = node.requests().into_iter().filter(|r| r.ends_with("/free")).collect();
     assert_eq!(usual.len(), 2, "{usual:?}");
     assert!(node.requests().iter().filter(|r| is_whole_mempool(r)).count() <= 2);
+}
+
+#[tokio::test]
+async fn checking_a_batch_of_pending_outputs_reads_the_pool_once() {
+    let node = scala_node(
+        &["a", "b", "c"],
+        &[],
+        vec![
+            pending_tx("parent", &["x"], &["a", "b", "c"]),
+            pending_tx("child", &["b"], &["z"]),
+        ],
+    );
+    let client = node.client();
+    for expected_reads in 1..=2 {
+        let answers = client
+            .mempool_spends_each(["a", "b", "c"].map(String::from).to_vec(), 3)
+            .await;
+        assert_eq!(answers["a"], Ok(false));
+        assert_eq!(answers["b"], Ok(true));
+        assert_eq!(answers["c"], Ok(false));
+        assert_eq!(
+            node.requests().iter().filter(|r| is_whole_mempool(r)).count(),
+            expected_reads
+        );
+    }
 }
 
 #[tokio::test]

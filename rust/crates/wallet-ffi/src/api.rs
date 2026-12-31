@@ -810,7 +810,12 @@ pub async fn get_balance(address: String, node_url: Option<String>) -> Result<St
         .await
         .map_err(|e| ArgusError::NodeError(e).to_json_string())?;
     let txs = match address_to_ergo_tree(&address) {
-        Ok(tree) => client.mempool_txs_for(&tree).await.unwrap_or_default(),
+        Ok(tree) => {
+            let listed = client.mempool_txs_for(&tree).await.unwrap_or_default();
+            mempool::verified_pending(&client, &listed, &HashSet::from([tree]), &boxes, 1)
+                .await
+                .unwrap_or_default()
+        }
         Err(_) => Vec::new(),
     };
     Ok(balance_from_inputs(&address, &boxes, &txs).to_string())
@@ -5215,6 +5220,7 @@ mod tests {
 
     #[test]
     fn dapp_prepare_sign_refuses_empty_and_foreign_transactions() {
+        let node = mempool::tests::Node::start(mempool::tests::Chain::default());
         let session: serde_json::Value =
             serde_json::from_str(&wallet_create(APPKIT.to_string(), "".into()).unwrap()).unwrap();
         let handle_id: u64 = session["handle_id"].as_str().unwrap().parse().unwrap();
@@ -5244,13 +5250,17 @@ mod tests {
             })
             .to_string()
         };
-        let err = |r: Result<String, String>| r.unwrap_err();
-        assert!(err(rt.block_on(dapp_prepare_sign(handle_id, r#"{"inputs": [], "outputs": []}"#.into(), None))).contains("no inputs"));
-        assert!(err(rt.block_on(dapp_prepare_sign(handle_id, tx_with(foreign_tree), None))).contains("another wallet"));
-        let ok: serde_json::Value = serde_json::from_str(&rt.block_on(dapp_prepare_sign(handle_id, tx_with(&own_tree), None)).unwrap()).unwrap();
+        let prepare = |tx| rt.block_on(dapp_prepare_sign(handle_id, tx, Some(node.url.clone())));
+        let empty = prepare(r#"{"inputs": [], "outputs": []}"#.into()).unwrap_err();
+        assert!(empty.contains("no inputs"));
+        assert!(prepare(tx_with(foreign_tree))
+            .unwrap_err()
+            .contains("another wallet"));
+        let ok: serde_json::Value = serde_json::from_str(&prepare(tx_with(&own_tree)).unwrap()).unwrap();
         assert!(ok["preparation_id"].as_u64().unwrap() > 0);
         assert_eq!(ok["miner_fee"], 1_100_000);
         assert_eq!(ok["summary"]["all_inputs_owned"], true);
+        wallet_lock(handle_id).unwrap();
     }
 
     /// The id ergo-lib gives a box with these fields: its JSON parser

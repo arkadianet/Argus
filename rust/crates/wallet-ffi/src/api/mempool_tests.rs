@@ -42,11 +42,14 @@ pub(crate) struct Chain {
     pub(crate) unspent: HashMap<String, Vec<ErgoBox>>,
     /// What `/transactions/unconfirmed/byErgoTree` lists, per script.
     pub(crate) listed: HashMap<String, Vec<serde_json::Value>>,
+    /// Each pending transaction once, including sends to other addresses.
+    pool: Vec<serde_json::Value>,
     /// Box ids some mempool transaction spends.
     pub(crate) spent_in_mempool: HashSet<String>,
     /// Outputs of mempool transactions, by id.
     pub(crate) pending_outputs: HashMap<String, serde_json::Value>,
     pub(crate) mempool_down: bool,
+    whole_pool_down: bool,
 }
 
 impl Chain {
@@ -61,6 +64,7 @@ impl Chain {
     /// Add a pending transaction and list it the way a node would: under
     /// the script of every confirmed input box and of every output.
     pub(crate) fn pend(&mut self, tx: &serde_json::Value) {
+        self.pool.push(tx.clone());
         let confirmed: HashMap<String, String> = self
             .unspent
             .values()
@@ -92,23 +96,45 @@ impl Chain {
             (200, r#"{"fullHeight":1500000,"headersHeight":1500000}"#.into())
         } else if target.contains("/blockchain/box/unspent/byAddress") {
             let address: String = serde_json::from_str(body).unwrap();
-            let boxes = match first_page {
+            let mut boxes = match first_page {
                 true => self.unspent.get(&address).cloned().unwrap_or_default(),
                 false => Vec::new(),
             };
+            if target.contains("excludeMempoolSpent=true") {
+                boxes.retain(|b| !self.spent_in_mempool.contains(&b.box_id().to_string()));
+            }
             (200, serde_json::to_string(&boxes).unwrap())
-        } else if target.contains("/transactions/unconfirmed/byErgoTree") {
-            if self.mempool_down {
+        } else if target.starts_with("/api/v1/mempool/") {
+            // The public node reports an unknown endpoint as a bad request.
+            (
+                400,
+                serde_json::json!({
+                    "error": 400,
+                    "reason": "bad.request",
+                    "detail": "The requested resource/endpoint could not be found."
+                })
+                .to_string(),
+            )
+        } else if target.contains("/transactions/unconfirmed/byErgoTree")
+            || target.contains("/transactions/unconfirmed?")
+        {
+            if self.mempool_down || (self.whole_pool_down && target.contains("/transactions/unconfirmed?")) {
                 return (500, r#"{"error":500,"reason":"mempool unavailable"}"#.into());
             }
-            let tree: String = serde_json::from_str(body).unwrap();
-            let txs = match first_page {
-                true => self.listed.get(&tree).cloned().unwrap_or_default(),
-                false => Vec::new(),
+            let txs: &[_] = if !first_page {
+                &[]
+            } else if target.contains("/byErgoTree") {
+                let tree: String = serde_json::from_str(body).unwrap();
+                self.listed.get(&tree).map(Vec::as_slice).unwrap_or_default()
+            } else {
+                &self.pool
             };
-            (200, serde_json::to_string(&txs).unwrap())
+            (200, serde_json::to_string(txs).unwrap())
         } else if target.contains("/transactions/unconfirmed/inputs/byBoxId/") {
-            match self.spent_in_mempool.contains(id) {
+            // As Scala answers it: the box is looked up in the confirmed
+            // state, so a box that a pool transaction created is not found
+            // even when another pool transaction spends it.
+            match self.spent_in_mempool.contains(id) && !self.pending_outputs.contains_key(id) {
                 true => (200, format!(r#"{{"boxId":"{id}"}}"#)),
                 false => (404, NOT_FOUND.into()),
             }
@@ -453,21 +479,42 @@ async fn every_gathering_path_skips_the_spent_box_and_follows_the_policy() {
 }
 
 #[tokio::test]
+async fn a_confirmed_box_sent_away_without_change_is_not_offered() {
+    let _policy = policy(true);
+    let w = Sent::new(24);
+    let mut chain = Chain::default();
+    chain
+        .unspent
+        .insert(w.address.clone(), vec![w.spent.clone(), w.free.clone()]);
+    let paid = boxed(
+        &address_to_ergo_tree(&w.foreign).unwrap(),
+        &tx_id(4),
+        0,
+        ERG - 1_100_000,
+    );
+    chain.pend(&pending_tx(&tx_id(4), &[&w.spent], &[&paid]));
+    // Some nodes match only outputs in the script query. No change came
+    // back, so the wallet's script cannot reveal this pending spend.
+    chain.listed.remove(&tree_of(&w.spent));
+    let node = Node::start(chain);
+    let client = node.client().await;
+    let (_, confirmed) = client.get_unspent(&w.address).await.unwrap();
+    assert_eq!(ids(&confirmed), vec![Sent::id(&w.spent), Sent::id(&w.free)]);
+    let (_, inputs) = super::super::gather_unspent(w.handle, &client, std::slice::from_ref(&w.address))
+        .await
+        .unwrap();
+    assert_eq!(ids(&inputs), vec![Sent::id(&w.free)]);
+}
+
+#[tokio::test]
 async fn a_pending_spend_that_pays_elsewhere_is_found_by_box_id() {
     let _policy = policy(true);
     let mut w = Sent::new(12);
     // The change is forwarded whole to someone else. That transaction's
     // input was never confirmed and it pays nothing to the wallet, so no
-    // list the wallet reads contains it.
+    // address-specific list the wallet reads contains it.
     let onward = boxed(&address_to_ergo_tree(&w.foreign).unwrap(), &tx_id(4), 0, 697_800_000);
-    let forward = pending_tx(&tx_id(4), &[&w.change], &[&onward]);
-    w.chain.spent_in_mempool.insert(Sent::id(&w.change));
-    w.chain.pending_outputs.insert(Sent::id(&onward), serde_json::to_value(&onward).unwrap());
-    w.chain
-        .listed
-        .entry(address_to_ergo_tree(&w.foreign).unwrap())
-        .or_default()
-        .push(forward);
+    w.chain.pend(&pending_tx(&tx_id(4), &[&w.change], &[&onward]));
     let node = Node::start(w.chain.clone());
     let client = node.client().await;
     let (_, inputs) = super::super::gather_unspent(w.handle, &client, &[w.address.clone()])
@@ -482,6 +529,48 @@ async fn a_pending_spend_that_pays_elsewhere_is_found_by_box_id() {
     let summary = &serde_json::from_str::<serde_json::Value>(&raw).unwrap()["summary"];
     assert_eq!(summary["pending_in_nano_erg"], 0);
     assert_eq!(summary["balance_nano_erg"], 50_000_000);
+    assert!(node
+        .requests()
+        .iter()
+        .any(|r| r.starts_with("/transactions/unconfirmed?")));
+    let raw = super::super::get_balance(w.address.clone(), Some(node.url.clone()))
+        .await
+        .unwrap();
+    let watched: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(watched["summary"], *summary);
+}
+
+#[tokio::test]
+async fn unverified_change_is_neither_offered_nor_counted_as_arriving() {
+    let _policy = policy(true);
+    let mut w = Sent::new(25);
+    // The script list shows change, but we cannot tell whether it has
+    // already been forwarded to another address.
+    w.chain.whole_pool_down = true;
+    let node = Node::start(w.chain.clone());
+    let client = node.client().await;
+    let (_, inputs) = super::super::gather_unspent(w.handle, &client, std::slice::from_ref(&w.address))
+        .await
+        .unwrap();
+    assert_eq!(ids(&inputs), vec![Sent::id(&w.free)]);
+    let error =
+        super::super::dapp_prepare_sign(w.handle, dapp_tx(&w.change, &w.foreign), Some(node.url.clone()))
+            .await
+            .unwrap_err();
+    assert!(message(&error).contains("could not check"), "{error}");
+    let raw = super::super::get_sync_inputs(vec![w.address.clone()], Some(node.url.clone()))
+        .await
+        .unwrap();
+    let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(view["balances"][&w.address]["balance_nano_erg"], ERG + 50_000_000);
+    assert!(view["summary"].is_null());
+    assert!(view["utxo_count"].is_null());
+    let raw = super::super::get_balance(w.address.clone(), Some(node.url.clone()))
+        .await
+        .unwrap();
+    let watched: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(watched["balance_nano_erg"], ERG + 50_000_000);
+    assert_eq!(watched["summary"]["pending_in_nano_erg"], 0);
 }
 
 #[tokio::test]
@@ -633,13 +722,7 @@ async fn waiting_never_promises_change_already_forwarded() {
     // The change was forwarded whole to someone else by a second pending
     // transaction that no list of the wallet's shows.
     let onward = boxed(&address_to_ergo_tree(&w.foreign).unwrap(), &tx_id(7), 0, 697_800_000);
-    let forward = pending_tx(&tx_id(7), &[&w.change], &[&onward]);
-    w.chain.spent_in_mempool.insert(Sent::id(&w.change));
-    w.chain
-        .listed
-        .entry(address_to_ergo_tree(&w.foreign).unwrap())
-        .or_default()
-        .push(forward);
+    w.chain.pend(&pending_tx(&tx_id(7), &[&w.change], &[&onward]));
     let node = Node::start(w.chain.clone());
     let error = send(&w, &node, 500_000_000).await.unwrap_err();
     assert!(!message(&error).contains("still confirming"), "{error}");
