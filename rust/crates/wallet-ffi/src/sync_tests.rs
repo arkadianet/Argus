@@ -22,14 +22,15 @@ impl ReplayNode {
         // The output carries its id, as a node's always does: the UTXO count
         // after the pending spend settles counts it in place of the input.
         let pending = serde_json::json!([{
-            "id": "pending-test",
+            "id": "ab".repeat(32),
             "inputs": [{"boxId": fixture["items"][0]["boxId"]}],
-            "outputs": [{"boxId": "pending-out", "ergoTree": tree, "value": 123, "assets": []}]
+            "outputs": [{"boxId": "cd".repeat(32), "ergoTree": tree, "value": 123, "assets": []}]
         }]);
         let boxes = serde_json::json!([fixture["items"][0], fixture["items"][1]]);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        wallet_net::forget_mempool_routes(&url);
         let stop = Arc::new(AtomicBool::new(false));
         let reads = Arc::new((Mutex::new((0, 0)), Condvar::new()));
         let concurrent = Arc::new(AtomicBool::new(true));
@@ -68,6 +69,10 @@ impl ReplayNode {
                     let failed = (unspent && fail_boxes) || (mempool && fail_mempool);
                     let reply = if failed { "unavailable".into() } else if unspent { boxes.to_string() }
                         else if mempool { pending.to_string() }
+                        else if request.contains("/api/v1/mempool/transactions?box=") {
+                            // No pending transaction spends the payment above.
+                            r#"{"items":[],"page":{"limit":1,"next_cursor":null,"has_more":false}}"#.into()
+                        }
                         else if request.contains("/info") { r#"{"fullHeight":1500000,"headersHeight":1500000}"#.into() }
                         else { "1500000".into() };
                     let status = if failed { "500 Internal Server Error" } else { "200 OK" };

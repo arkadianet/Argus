@@ -544,8 +544,8 @@ async fn sync_read_in_turn(client: &ErgoNodeClient, address: &str) -> SyncRead {
 /// the rows, the summary is null when any confirmed listing failed: a
 /// missing listing hides spent inputs. Unconfirmed outputs that a pending
 /// transaction paying elsewhere already spends are found by id, a few at
-/// most per sync and `concurrency` at a time; a lookup that fails leaves
-/// the output counted.
+/// most per sync and `concurrency` at a time. If a lookup fails, keep the
+/// confirmed balances and mark the pending figures unavailable.
 async fn sync_inputs_json(
     client: &ErgoNodeClient,
     reads: Vec<SyncRead>,
@@ -564,8 +564,13 @@ async fn sync_inputs_json(
             Err(_) => complete = false,
         }
     }
-    let markers = spent_elsewhere(client, &union, &trees, &confirmed, concurrency).await;
-    let valued: Vec<serde_json::Value> = union.iter().chain(markers.iter()).cloned().collect();
+    let valued = match verified_pending(client, &union, &trees, &confirmed, concurrency).await {
+        Some(txs) => txs,
+        None => {
+            complete = false;
+            Vec::new()
+        }
+    };
 
     let mut balances = serde_json::Map::new();
     for read in &reads {
@@ -644,29 +649,36 @@ fn settled_box_count(
         + arriving_ids(txs, trees, confirmed_ids).len()
 }
 
-/// Id-less marker transactions spending the set's unconfirmed outputs that a
-/// pending transaction already spends without paying the set, so the
-/// valuation does not count them as arriving.
-async fn spent_elsewhere(
+/// Add id-less markers to the valuation for outputs already spent elsewhere.
+/// Missing checks (including those over the limit) leave the pending balance
+/// unknown. They cannot establish that change is still on its way.
+pub(super) async fn verified_pending(
     client: &ErgoNodeClient,
     union: &[serde_json::Value],
     trees: &HashSet<String>,
     confirmed: &[ErgoBox],
     concurrency: usize,
-) -> Vec<serde_json::Value> {
+) -> Option<Vec<serde_json::Value>> {
     let confirmed: HashSet<String> = confirmed.iter().map(|b| b.box_id().to_string()).collect();
     let candidates: Vec<String> = arriving_ids(union, trees, &confirmed).into_iter().collect();
+    let expected = candidates.len();
     let answers = client.mempool_spends_each(candidates, concurrency).await;
+    if answers.len() != expected || answers.values().any(Result::is_err) {
+        return None;
+    }
     let mut spent: Vec<String> = answers
         .into_iter()
         .filter(|(_, answer)| matches!(answer, Ok(true)))
         .map(|(id, _)| id)
         .collect();
     spent.sort();
-    spent
-        .into_iter()
-        .map(|id| serde_json::json!({ "inputs": [{ "boxId": id }] }))
-        .collect()
+    let mut valued = union.to_vec();
+    valued.extend(
+        spent
+            .into_iter()
+            .map(|id| serde_json::json!({ "inputs": [{ "boxId": id }] })),
+    );
+    Some(valued)
 }
 
 /// Balances, pending activity and the pending summary for a wallet this

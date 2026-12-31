@@ -215,6 +215,14 @@ pub struct ErgoNodeClient {
     url: String,
 }
 
+/// The confirmed balance includes inputs of pending payments. Coin
+/// selection must exclude them even when no change returns to the address.
+#[derive(Clone, Copy)]
+enum UnspentView {
+    Confirmed,
+    ForSpending,
+}
+
 /// A list of pending transactions to read page by page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending<'a> {
@@ -356,8 +364,23 @@ impl ErgoNodeClient {
         offset: u64,
         limit: u64,
     ) -> Result<Vec<ErgoBox>, String> {
+        self.unspent_page(address, offset, limit, UnspentView::Confirmed)
+            .await
+    }
+
+    async fn unspent_page(
+        &self,
+        address: &str,
+        offset: u64,
+        limit: u64,
+        view: UnspentView,
+    ) -> Result<Vec<ErgoBox>, String> {
+        let filter = match view {
+            UnspentView::Confirmed => "",
+            UnspentView::ForSpending => "&excludeMempoolSpent=true",
+        };
         let endpoint = format!(
-            "/blockchain/box/unspent/byAddress?offset={offset}&limit={limit}"
+            "/blockchain/box/unspent/byAddress?offset={offset}&limit={limit}{filter}"
         );
         let body =
             serde_json::to_string(address).map_err(|e| format!("JSON serialize: {e}"))?;
@@ -366,6 +389,9 @@ impl ErgoNodeClient {
             .send_post_req(&endpoint, body)
             .await
             .map_err(|e| format!("Node request: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("Unspent box query failed ({})", response.status()));
+        }
         let text = response
             .text()
             .await
@@ -490,12 +516,12 @@ impl ErgoNodeClient {
         parse_parameters(params)
     }
 
-    async fn all_unspent_boxes(&self, address: &str) -> Result<Vec<ErgoBox>, String> {
+    async fn all_unspent_boxes(&self, address: &str, view: UnspentView) -> Result<Vec<ErgoBox>, String> {
         let mut all = Vec::new();
         let mut offset = 0u64;
         loop {
             let page = self
-                .unspent_boxes_by_address(address, offset, UNSPENT_PAGE_SIZE)
+                .unspent_page(address, offset, UNSPENT_PAGE_SIZE, view)
                 .await?;
             let n = page.len();
             all.extend(page);
@@ -522,7 +548,15 @@ impl ErgoNodeClient {
         &self,
         address: &str,
     ) -> Result<(Vec<ErgoBox>, Vec<ergo_tx::Eip12InputBox>), String> {
-        let boxes = self.all_unspent_boxes(address).await?;
+        self.unspent_inputs(address, UnspentView::Confirmed).await
+    }
+
+    async fn unspent_inputs(
+        &self,
+        address: &str,
+        view: UnspentView,
+    ) -> Result<(Vec<ErgoBox>, Vec<ergo_tx::Eip12InputBox>), String> {
+        let boxes = self.all_unspent_boxes(address, view).await?;
         let eip12 = boxes
             .iter()
             .map(|b| {
@@ -587,11 +621,21 @@ impl ErgoNodeClient {
             } else {
                 match serde_json::from_str(&text).map_err(|e| format!("Parse: {e}"))? {
                     serde_json::Value::Array(arr) => arr,
-                    serde_json::Value::Object(map) => map
-                        .get("items")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .ok_or("Mempool answer is neither a list nor a page")?,
+                    serde_json::Value::Object(mut map) => {
+                        let Some(serde_json::Value::Array(items)) = map.remove("items") else {
+                            return Err("Mempool answer is neither a list nor a page".into());
+                        };
+                        // A short page ends an offset scan. A cursor saying
+                        // there is more makes that result incomplete.
+                        if items.len() < MEMPOOL_PAGE
+                            && map.get("page").is_some_and(|page| {
+                                !page["next_cursor"].is_null() || page["has_more"] == true
+                            })
+                        {
+                            return Err("Mempool page ended with more transactions to read".into());
+                        }
+                        items
+                    }
                     _ => return Err("Mempool answer is neither a list nor a page".into()),
                 }
             };
@@ -679,7 +723,9 @@ impl ErgoNodeClient {
         &self,
         address: &str,
     ) -> Result<crate::mempool::AddressRead, String> {
-        let confirmed = self.get_unspent(address).await?;
+        // Some nodes match only outputs in byErgoTree. A payment with no
+        // change to this script is visible only in the filtered UTXO read.
+        let confirmed = self.unspent_inputs(address, UnspentView::ForSpending).await?;
         let tree = address_to_ergo_tree(address)?;
         let mempool = self
             .mempool_txs_complete(&tree)
@@ -726,7 +772,7 @@ impl ErgoNodeClient {
         address: &str,
     ) -> Result<(u64, Vec<(String, u64)>), String> {
         use std::collections::HashMap;
-        let boxes = self.all_unspent_boxes(address).await?;
+        let boxes = self.all_unspent_boxes(address, UnspentView::Confirmed).await?;
         let erg_total: u64 = boxes
             .iter()
             .fold(0u64, |acc, b| acc.saturating_add(*b.value.as_u64()));
