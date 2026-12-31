@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:argus_wallet/bridge/frb_generated.dart';
 import 'package:argus_wallet/services/network_controller.dart';
+import 'package:argus_wallet/services/storage_rent.dart'
+    show rentPeriodBlocks, rentWhen;
 import 'package:argus_wallet/services/wallet_service.dart';
 import 'package:argus_wallet/theme/argus_theme.dart';
 import 'package:argus_wallet/ui/utxo_management_screen.dart';
@@ -313,6 +315,9 @@ void main() {
       ),
       findsOneWidget,
     );
+    // The review dates the new box from today. The fixed-date formatter
+    // cases live in storage_rent_test.dart.
+    final due = rentWhen(rentPeriodBlocks);
     await tester.tap(find.text('Review cleanup'));
     await tester.pumpAndSettle();
     expect(api.consolidated, isNull, reason: 'nothing prepared yet');
@@ -325,7 +330,7 @@ void main() {
       ('Argus fee', '0.0011 ERG'),
       ('Total value in', '42.001 ERG'),
       ('Value after fees', '41.9988 ERG'),
-      ('New box rent', '0.13875 ERG, due ~Oct 2030'),
+      ('New box rent', '0.13875 ERG, due $due'),
     ]) {
       expect(find.text(label), findsOneWidget, reason: label);
       expect(find.text(value), findsWidgets, reason: label);
@@ -467,6 +472,7 @@ void main() {
     await open(tester, openCleanup: true);
     expect(find.text('Resulting boxes'), findsOneWidget);
     expect(find.text('Sign & broadcast'), findsOneWidget);
+    await tester.ensureVisible(find.text('Cancel'));
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(api.consolidated, isNull);
