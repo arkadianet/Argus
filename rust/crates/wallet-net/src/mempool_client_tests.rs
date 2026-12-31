@@ -172,7 +172,7 @@ async fn a_list_past_the_cap_shows_but_cannot_be_spent_from() {
 
 #[tokio::test]
 async fn a_pending_spend_is_read_by_box_id() {
-    let node = Node::start(|target| {
+    let node = Node::start(scala_only(|target| {
         if target.ends_with("/spent") {
             (200, r#"{"boxId":"spent","spendingProof":{}}"#.into())
         } else if target.ends_with("/free") {
@@ -184,7 +184,7 @@ async fn a_pending_spend_is_read_by_box_id() {
         } else {
             (503, String::new())
         }
-    });
+    }));
     let client = node.client();
     assert!(client.mempool_spends("spent").await.unwrap());
     assert!(!client.mempool_spends("free").await.unwrap());
@@ -196,6 +196,7 @@ async fn a_pending_spend_is_read_by_box_id() {
     assert!(node
         .requests()
         .iter()
+        .filter(|r| !is_native(r) && !is_native_tx(r))
         .all(|r| r.starts_with("GET /transactions/unconfirmed/inputs/byBoxId/")));
 }
 
@@ -241,14 +242,14 @@ async fn a_spending_read_fails_when_the_mempool_cannot_be_read() {
 
 #[tokio::test]
 async fn only_unconfirmed_boxes_nothing_pending_spends_stay_offered() {
-    let node = Node::start(|target| {
+    let node = Node::start(scala_only(|target| {
         let id = target.rsplit('/').next().unwrap_or_default();
         match id {
             "free" | "still-coming" => (404, NOT_FOUND.into()),
             "spent" | "forwarded" => (200, format!(r#"{{"boxId":"{id}"}}"#)),
             _ => (500, String::new()),
         }
-    });
+    }));
     let fixture = |index: u16| -> ErgoBox {
         serde_json::from_value(serde_json::json!({
             "transactionId": "91".repeat(32), "index": index, "value": 1000000,
@@ -364,6 +365,17 @@ fn is_native_tx(target: &str) -> bool {
     target.contains("/api/v1/mempool/transactions")
 }
 
+/// A node that serves the Scala by-id routes only: the Rust node's own
+/// addresses answer 404 with no body.
+fn scala_only(
+    f: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+) -> impl Fn(&str) -> (u16, String) + Send + Sync + 'static {
+    move |target| match is_native(target) || is_native_tx(target) {
+        true => (404, String::new()),
+        false => f(target),
+    }
+}
+
 fn is_whole_mempool(target: &str) -> bool {
     target.starts_with("GET /transactions/unconfirmed?")
 }
@@ -404,10 +416,10 @@ fn rust_node(txs: Vec<serde_json::Value>) -> Node {
 
 #[tokio::test]
 async fn a_scala_not_found_is_not_spent_and_the_route_is_remembered() {
-    let node = Node::start(|target| match is_scala_by_id(target) {
+    let node = Node::start(scala_only(|target| match is_scala_by_id(target) {
         true => (404, NOT_FOUND.into()),
         false => (500, String::new()),
-    });
+    }));
     let client = node.client();
     assert_eq!(client.spend_route(), None);
     assert!(!client.mempool_spends("free").await.unwrap());
@@ -417,6 +429,8 @@ async fn a_scala_not_found_is_not_spent_and_the_route_is_remembered() {
     assert_eq!(
         node.requests(),
         [
+            "GET /api/v1/mempool/transactions?box=free&limit=1",
+            "GET /api/v1/mempool/by-box-id/free",
             "GET /transactions/unconfirmed/inputs/byBoxId/free",
             "GET /transactions/unconfirmed/inputs/byBoxId/also-free",
         ]
@@ -433,9 +447,9 @@ async fn an_empty_404_is_not_read_as_not_spent() {
     assert_eq!(
         node.requests(),
         [
-            "GET /transactions/unconfirmed/inputs/byBoxId/forwarded",
             "GET /api/v1/mempool/transactions?box=forwarded&limit=1",
             "GET /api/v1/mempool/by-box-id/forwarded",
+            "GET /transactions/unconfirmed/inputs/byBoxId/forwarded",
             "GET /transactions/unconfirmed?offset=0&limit=100",
         ]
     );
@@ -498,7 +512,9 @@ async fn the_rust_nodes_own_lookup_answers_when_it_is_reachable() {
             (404, String::new())
         } else if is_native_tx(target) {
             // 0.18 ignores `box` and lists its whole pool.
-            if target.contains("/transactions/9999") {
+            if target.ends_with(T1) {
+                (200, serde_json::json!({"tx_id": T1, "inputs": [{"box_id": "forwarded"}]}).to_string())
+            } else if target.contains("/transactions/9999") {
                 (200, serde_json::json!({"tx_id": T9, "inputs": [{"box_id": "other"}]}).to_string())
             } else {
                 (200, serde_json::json!({"items": [{"tx_id": T9}], "page": {"limit": 1, "next_cursor": "x"}}).to_string())
@@ -507,7 +523,7 @@ async fn the_rust_nodes_own_lookup_answers_when_it_is_reachable() {
             match id_of(target) {
                 "forwarded" => (
                     200,
-                    r#"{"items":[{"tx_id":"t1","fee":"1000000","fee_per_byte":"4000","size_bytes":250,"input_count":1,"output_count":2}],"page":{"limit":50,"next_cursor":null}}"#.into(),
+                    serde_json::json!({"items":[{"tx_id":T1,"fee":"1000000"}],"page":{"limit":50,"next_cursor":null}}).to_string(),
                 ),
                 _ => (200, r#"{"items":[],"page":{"limit":50,"next_cursor":null}}"#.into()),
             }
@@ -522,10 +538,10 @@ async fn the_rust_nodes_own_lookup_answers_when_it_is_reachable() {
     assert_eq!(
         node.requests(),
         [
-            "GET /transactions/unconfirmed/inputs/byBoxId/forwarded",
             "GET /api/v1/mempool/transactions?box=forwarded&limit=1",
             "GET /api/v1/mempool/transactions/9999999999999999999999999999999999999999999999999999999999999999",
             "GET /api/v1/mempool/by-box-id/forwarded",
+            "GET /api/v1/mempool/transactions/1111111111111111111111111111111111111111111111111111111111111111",
             "GET /api/v1/mempool/by-box-id/free",
         ]
     );
@@ -715,9 +731,9 @@ async fn a_019_node_answers_on_the_transactions_filter_and_it_is_remembered() {
     let free = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
     assert!(!client.mempool_spends(free).await.unwrap());
     let requests = node.requests();
-    // The by-id address once, then only the new one.
-    assert_eq!(requests.len(), 1 + 2 + 1, "{requests:?}");
-    assert!(requests[3].contains("transactions?box=cdcd"));
+    // The probe and its detail once, then only the new address.
+    assert_eq!(requests.len(), 2 + 1, "{requests:?}");
+    assert!(requests[2].contains("transactions?box=cdcd"));
 }
 
 #[tokio::test]
@@ -728,13 +744,15 @@ async fn a_019_node_that_changes_back_or_stops_is_worked_out_again() {
     let node = Node::start(move |target| {
         if is_scala_by_id(target) {
             (404, String::new())
-        } else if is_native_tx(target) {
+        } else if target.contains("transactions?box=") {
             match up_now.load(Ordering::SeqCst) {
                 true => (200, r#"{"items":[],"page":{"limit":1,"next_cursor":null}}"#.into()),
                 false => (404, String::new()),
             }
         } else if is_native(target) {
-            (200, r#"{"items":[{"tx_id":"t"}],"page":{"limit":50,"next_cursor":null}}"#.into())
+            (200, serde_json::json!({"items": [{"tx_id": T1}], "page": {"limit": 50, "next_cursor": null}}).to_string())
+        } else if target.contains(&format!("/api/v1/mempool/transactions/{T1}")) {
+            (200, serde_json::json!({"tx_id": T1, "inputs": [{"box_id": BOX}]}).to_string())
         } else {
             (500, String::new())
         }
@@ -789,4 +807,21 @@ async fn a_410_moved_from_the_old_address_is_an_unknown_address() {
         }
     });
     assert!(node.client().mempool_spends(BOX).await.unwrap());
+}
+
+#[tokio::test]
+async fn the_scala_route_of_a_rust_node_does_not_outvote_its_own_answer() {
+    // Seen on 0.18.3 and 0.19: `inputs/byBoxId` says not-found for a box that
+    // one pool transaction created and another one spends.
+    let node = Node::start(|target| {
+        if is_scala_by_id(target) {
+            (404, NOT_FOUND.into())
+        } else if target.contains("transactions?box=") {
+            (200, serde_json::json!({"items": [{"tx_id": T1}], "page": {"next_cursor": null}}).to_string())
+        } else {
+            (200, serde_json::json!({"tx_id": T1, "inputs": [{"box_id": BOX}]}).to_string())
+        }
+    });
+    assert!(node.client().mempool_spends(BOX).await.unwrap());
+    assert!(node.requests().iter().all(|r| !is_scala_by_id(r)));
 }

@@ -246,10 +246,13 @@ impl ErgoNodeClient {
         // In order. A failure stops here: it says nothing about which route
         // the node serves, so nothing is learned from it.
         let mut passed = Vec::new();
+        // The Rust node's own routes first: its Scala-compatible by-id route
+        // answers "not found" for a box that a pool transaction created and
+        // another one spends, which would read as "not spent".
         for route in [
-            SpendRoute::InputsByBoxId,
             SpendRoute::NativeTransactions,
             SpendRoute::Native,
+            SpendRoute::InputsByBoxId,
             SpendRoute::WholeMempool,
         ] {
             match self.spends_on(route, box_id, whole).await? {
@@ -302,7 +305,18 @@ impl ErgoNodeClient {
                             return Ok(ById::Unserved(format!("{what}: 200{}", excerpt(&body))));
                         };
                         if !items.is_empty() {
-                            return Ok(ById::Answer(true));
+                            // 0.18 lists the transactions that create the box
+                            // too: read who spends it.
+                            if items.len() > 20 {
+                                return Err(format!("{what} for {box_id} listed {} transactions", items.len()));
+                            }
+                            return match self.spender_among(items, box_id, what).await? {
+                                true => Ok(ById::Answer(true)),
+                                false if !page.as_ref().is_some_and(|p| !p["page"]["next_cursor"].is_null()) => {
+                                    Ok(ById::Answer(false))
+                                }
+                                false => Err(format!("{what} for {box_id} has more to read")),
+                            };
                         }
                         // No spender on this page, yet more pages: not an
                         // answer to trust either way.
@@ -354,37 +368,56 @@ impl ErgoNodeClient {
         let Some(items) = page.as_ref().and_then(|p| p["items"].as_array()) else {
             return Ok(ById::Unserved(format!("{what}: 200{}", excerpt(&body))));
         };
-        let Some(first) = items.first() else {
+        if items.is_empty() {
             return Ok(ById::Answer(false));
-        };
-        let Some(tx_id) = first["tx_id"].as_str().filter(|t| is_hex64(t)) else {
-            return Ok(ById::Unserved(format!("{what}: a listed transaction has no id")));
-        };
-        let (status, detail) = self
-            .get_text(&format!("/api/v1/mempool/transactions/{tx_id}"))
-            .await?;
-        if status == 404 {
-            // Gone from the pool between the two reads; not an answer.
-            return Err(format!("{what} for {box_id}: {tx_id} left the pool, ask again"));
         }
-        if status != 200 {
-            return Err(format!("{what} for {box_id}: detail of {tx_id} failed ({status})"));
-        }
-        let spends = serde_json::from_str::<serde_json::Value>(&detail)
-            .ok()
-            .and_then(|d| {
-                d["inputs"].as_array().map(|inputs| {
-                    inputs
-                        .iter()
-                        .any(|i| i["box_id"].as_str().is_some_and(|b| b.eq_ignore_ascii_case(&id)))
-                })
-            });
-        match spends {
-            Some(true) => Ok(ById::Answer(true)),
-            _ => Ok(ById::Unserved(format!(
-                "{what}: the node lists {tx_id} for a box it does not spend, so it does not filter"
+        // Only the first listed transaction is read: one that does not spend
+        // the box shows a node that does not filter.
+        match self.spender_among(&items[..1], box_id, what).await? {
+            true => Ok(ById::Answer(true)),
+            false => Ok(ById::Unserved(format!(
+                "{what}: the node lists a transaction that does not spend the box, so it does not filter"
             ))),
         }
+    }
+
+    /// Whether one of the listed pool transactions names `box_id` among its
+    /// inputs, by reading each one's detail. A listing is not trusted on its
+    /// own: `by-box-id` of 0.18 also lists the transactions that create the
+    /// box, and a node that ignores `?box=` lists everything.
+    async fn spender_among(
+        &self,
+        items: &[serde_json::Value],
+        box_id: &str,
+        what: &str,
+    ) -> Result<bool, String> {
+        let id = box_id.to_ascii_lowercase();
+        for item in items {
+            let Some(tx_id) = item["tx_id"].as_str().filter(|t| is_hex64(t)) else {
+                return Err(format!("{what}: a listed transaction has no id"));
+            };
+            let (status, detail) = self
+                .get_text(&format!("/api/v1/mempool/transactions/{tx_id}"))
+                .await?;
+            // A 404 may mean it left the pool between the reads: no answer.
+            if status != 200 {
+                return Err(format!("{what} for {box_id}: detail of {tx_id} failed ({status})"));
+            }
+            let spends = serde_json::from_str::<serde_json::Value>(&detail)
+                .ok()
+                .and_then(|d| {
+                    d["inputs"].as_array().map(|inputs| {
+                        inputs.iter().any(|i| {
+                            i["box_id"].as_str().is_some_and(|b| b.eq_ignore_ascii_case(&id))
+                        })
+                    })
+                })
+                .ok_or_else(|| format!("{what}: detail of {tx_id} is not readable"))?;
+            if spends {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The pending output `box_id`, as the node lists it, or `None` when no
@@ -527,5 +560,85 @@ impl ErgoNodeClient {
             Some(output) => BoxStatus::Unconfirmed(output),
             None => BoxStatus::Unknown,
         })
+    }
+}
+
+/// Live check against real nodes: `cargo test -p wallet-net --lib live_spend_routes -- --ignored --nocapture`
+/// with `ARGUS_LIVE_NODES=host:port,host:port` (read only, GET requests).
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    fn client(addr: &str) -> ErgoNodeClient {
+        let (host, port) = addr.rsplit_once(':').unwrap();
+        ErgoNodeClient {
+            inner: Arc::new(crate::node_interface::NodeInterface::new_without_probe("", host, port).unwrap()),
+            url: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ARGUS_LIVE_NODES"]
+    async fn live_spend_routes() {
+        let Ok(nodes) = std::env::var("ARGUS_LIVE_NODES") else { return };
+        let clients: Vec<(String, ErgoNodeClient)> =
+            nodes.split(',').map(|a| (a.to_string(), client(a))).collect();
+        // Alternate between the nodes: what one learns must not leak into the other.
+        for round in 0..2 {
+            for (addr, c) in &clients {
+                let (_, list) = c.get_text("/api/v1/mempool/transactions?limit=5").await.unwrap();
+                let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+                let id = list["items"][0]["tx_id"].as_str().unwrap().to_string();
+                let (_, d) = c.get_text(&format!("/api/v1/mempool/transactions/{id}")).await.unwrap();
+                let d: serde_json::Value = serde_json::from_str(&d).unwrap();
+                let input = d["inputs"][0]["box_id"].as_str().unwrap().to_string();
+                let output = d["outputs"][0]["box_id"].as_str().unwrap().to_string();
+                let unknown = "0f".repeat(32);
+                // Ground truth: the whole pool, read until two passes agree.
+                let truth = |b: &String| {
+                    let b = b.clone();
+                    async move { c.spends_on(SpendRoute::WholeMempool, &b, &mut None).await }
+                };
+                let mut wants = Vec::new();
+                for b in [&input, &output, &unknown] {
+                    match truth(b).await {
+                        Ok(ById::Answer(t)) => wants.push(t),
+                        _ => panic!("no ground truth from {addr}"),
+                    }
+                }
+                println!("{addr} ground truth input/output/unknown: {wants:?}");
+                for route in [
+                    SpendRoute::InputsByBoxId,
+                    SpendRoute::NativeTransactions,
+                    SpendRoute::Native,
+                    SpendRoute::WholeMempool,
+                ] {
+                    let mut got = Vec::new();
+                    for (what, b, want) in [("input", &input, wants[0]), ("output", &output, wants[1]), ("unknown", &unknown, wants[2])] {
+                        let r = c.spends_on(route, b, &mut None).await;
+                        let shown = match &r {
+                            Ok(ById::Answer(s)) => {
+                                if *s != want && route != SpendRoute::InputsByBoxId {
+                                    panic!("{addr} {route:?} {what}: {s}, truth {want}");
+                                }
+                                match *s == want {
+                                    true => format!("{what}={s}"),
+                                    false => format!("{what}={s} MISMATCH(truth {want})"),
+                                }
+                            }
+                            Ok(ById::Unserved(why)) => format!("{what}=unserved({})", why.chars().take(40).collect::<String>()),
+                            Err(e) => format!("{what}=ERR({})", e.chars().take(60).collect::<String>()),
+                        };
+                        got.push(shown);
+                    }
+                    println!("round {round} {addr} {route:?}: {}", got.join(" "));
+                }
+                // The full lookup, which learns a route per node.
+                for (b, want) in [(&input, wants[0]), (&output, wants[1]), (&unknown, wants[2])] {
+                    println!("  mempool_spends -> {:?} (truth {want})", c.mempool_spends(b).await);
+                }
+                println!("round {round} {addr} learned {:?}", c.spend_route());
+            }
+        }
     }
 }
